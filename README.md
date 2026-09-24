@@ -164,6 +164,10 @@ acta pull    # pull latest from remote
 ]
 ```
 
+## License
+
+GPL-3.0. See `LICENSE`.
+
 ## Credits
 
 Developed by [@memoriainfinita](https://github.com/memoriainfinita) with the assistance of Claude Opus 4.8 (Anthropic).
