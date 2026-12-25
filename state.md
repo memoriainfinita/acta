@@ -1,6 +1,6 @@
 ---
 created: 2026-05-15
-last_updated: 2026-09-24
+last_updated: 2026-12-25
 ---
 
 # acta — project state
@@ -13,7 +13,8 @@ Production-ready. In daily use.
 
 | File | Location |
 |------|----------|
-| Source | `acta.ps1` |
+| Source | `acta.ps1`, UTF-8 with BOM: without it, Windows PowerShell 5.1 cannot parse the file |
+| Tests | `tests/acta.tests.ps1`, on temporary data, for 7 and 5.1 |
 | Active copy | `$HOME\scripts\acta.ps1` |
 | Data | `$HOME\.config\acta\acta.json` |
 | Log | `$HOME\.config\acta\acta-log.json` |
@@ -33,6 +34,19 @@ Sole remote since 2026-09-01; the Forgejo mirror was dropped.
 `add` `edit` `list` `search` `run` `delete` `log` `chain` `export` `import` `push` `pull`
 
 ## History
+
+### 2026-12-25 — Audit and fixes
+
+- A data file that cannot be read stops the command. Before, it counted as empty and the next `add` overwrote every snippet.
+- Saves go through a temporary file; the previous version stays in `<file>.bak-prev`.
+- IDs named in a chain or in the log are not reused. Before, deleting the highest ID gave it to the next snippet, and chains ran that one.
+- `push` and `pull` check the exit code of git. Before, they always said "Pushed." and "Pulled.".
+- Exit codes: `$LASTEXITCODE` is reset before each snippet, and a failing cmdlet counts as a failure.
+- Chains and `run 1,2,3` stop at the first failure; `--continue` runs the rest.
+- Snippets run in a script block with its own scope instead of `Invoke-Expression`: one that used `$s` changed the log entry.
+- `import` checks that the file is a list of snippets and keeps a dated copy. `search` is plain text, tags included.
+- `tags` is always a list and `id` a whole number, as the README says.
+- Not deployed: `$HOME\scripts\acta.ps1` still has the previous version.
 
 ### 2026-09-24 — `state.md` versioned again
 

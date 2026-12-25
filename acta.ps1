@@ -1,4 +1,4 @@
-$actaDir    = "$HOME\.config\acta"
+﻿$actaDir    = "$HOME\.config\acta"
 $actaFile   = "$actaDir\acta.json"
 $actaLogFile= "$actaDir\acta-log.json"
 $actaChains = "$actaDir\acta-chains.json"
@@ -11,35 +11,65 @@ function _acta_ensure {
     }
 }
 
+# $null means the file exists but cannot be read. Callers must stop there: treating it
+# as an empty list would let the next save wipe everything.
 function _acta_load_file($path) {
-    if (-not (Test-Path $path)) { return ,[System.Collections.ArrayList]@() }
+    $list = [System.Collections.ArrayList]@()
+    if (-not (Test-Path -LiteralPath $path)) { return ,$list }
     try {
-        $raw = Get-Content $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        $list = [System.Collections.ArrayList]@()
-        foreach ($i in @($raw)) { if ($i) { $list.Add($i) | Out-Null } }
+        $text = [System.IO.File]::ReadAllText($path)
+        if ($text.Trim() -eq '') { throw 'the file is empty' }
+        $raw = ConvertFrom-Json $text -ErrorAction Stop
+        foreach ($i in @($raw)) {
+            if ($null -eq $i) { continue }
+            if ($null -ne $i.id) { $i.id = [int]$i.id }
+            $list.Add($i) | Out-Null
+        }
         return ,$list
     } catch {
-        Write-Host "Error reading $path (may be corrupted) — $_" -ForegroundColor Red
-        return ,[System.Collections.ArrayList]@()
+        Write-Host "Cannot read $path — $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "Nothing was changed. Fix the file, or restore a copy with 'acta import <file>'." -ForegroundColor Yellow
+        if (Test-Path -LiteralPath "$path.bak-prev") { Write-Host "Previous version: $path.bak-prev" -ForegroundColor Yellow }
+        return $null
     }
 }
 
+# Writes to a temporary file and then swaps it in, so an interruption never leaves half a file.
+# The version before the last save stays in <file>.bak-prev.
 function _acta_save_file($path, $data) {
     try {
         _acta_ensure
-        if ($data.Count -eq 0) { '[]' | Set-Content $path -ErrorAction Stop }
-        else { $data | ConvertTo-Json -Depth 5 | Set-Content $path -ErrorAction Stop }
+        $items = @($data | Where-Object { $null -ne $_ })
+        $json  = if ($items.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $items -Depth 5 }
+        $tmp   = "$path.tmp"
+        [System.IO.File]::WriteAllText($tmp, $json + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding $false))
+        if (Test-Path -LiteralPath $path) { [System.IO.File]::Replace($tmp, $path, "$path.bak-prev") }
+        else { [System.IO.File]::Move($tmp, $path) }
+        return $true
     } catch {
-        Write-Host "Error saving $path — $_" -ForegroundColor Red
+        Write-Host "Error saving $path — $($_.Exception.Message)" -ForegroundColor Red
+        return $false
     }
 }
 
 function _acta_load   { return ,(_acta_load_file $actaFile) }
-function _acta_save($d){ _acta_save_file $actaFile $d }
+function _acta_save($d){ return (_acta_save_file $actaFile $d) }
 
-function _acta_next_id($data) {
-    if ($data.Count -eq 0) { return 1 }
-    return ($data | Measure-Object -Property id -Maximum).Maximum + 1
+function _acta_max($values) {
+    $max = 0
+    foreach ($v in $values) { if ($null -ne $v -and [int]$v -gt $max) { $max = [int]$v } }
+    return $max
+}
+
+function _acta_next_id($data) { return (_acta_max @($data | ForEach-Object { $_.id })) + 1 }
+
+# A deleted ID may still be named in a chain or in the log: giving it to another snippet
+# would make that chain run a different command.
+function _acta_next_snippet_id($data, $chains) {
+    $used = @($data | ForEach-Object { $_.id }) + @($chains | ForEach-Object { $_.ids })
+    $log = _acta_load_file $actaLogFile
+    if ($null -ne $log) { $used += @($log | ForEach-Object { $_.acta_id }) }
+    return (_acta_max $used) + 1
 }
 
 function _acta_print($s) {
@@ -54,6 +84,7 @@ function _acta_print($s) {
 
 function _acta_log_entry($acta_id, $title, $exit_code) {
     $log = _acta_load_file $actaLogFile
+    if ($null -eq $log) { return }
     $log.Add([PSCustomObject]@{
         id        = (_acta_next_id $log)
         acta_id   = $acta_id
@@ -61,7 +92,7 @@ function _acta_log_entry($acta_id, $title, $exit_code) {
         exit_code = $exit_code
         timestamp = (Get-Date -Format "yyyy-MM-dd HH:mm")
     }) | Out-Null
-    _acta_save_file $actaLogFile $log
+    _acta_save_file $actaLogFile $log | Out-Null
 }
 
 function _acta_parse_ids($raw) {
@@ -110,21 +141,81 @@ function _acta_parse_flags($tokens, $spec) {
     return $result
 }
 
-function _acta_run_one($s) {
+# Leaves the exit code in $result.Value; the snippet's own output goes straight to the pipeline.
+function _acta_run_one($s, [ref]$result) {
     Write-Host "Running [$($s.id)] $($s.title)" -ForegroundColor Cyan
-    $code = 0
+    $result.Value = 1
+    $global:LASTEXITCODE = 0
     try {
-        Invoke-Expression $s.command
-        $code = if ($LASTEXITCODE) { $LASTEXITCODE } else { 0 }
-        if ($code -ne 0) { Write-Host "Exited with code $code" -ForegroundColor Yellow }
+        # A script block has its own scope: whatever the snippet assigns cannot reach acta's variables
+        # A cmdlet that fails sets no exit code; only $?, read inside the block, tells
+        $global:_acta_ok = $true
+        & ([scriptblock]::Create($s.command + "`n`$global:_acta_ok = `$?"))
+        $result.Value = if ($global:LASTEXITCODE) { $global:LASTEXITCODE } elseif ($global:_acta_ok) { 0 } else { 1 }
+        if ($result.Value -ne 0) { Write-Host "Failed with code $($result.Value)" -ForegroundColor Yellow }
     } catch {
         Write-Host "Error: $_" -ForegroundColor Red
-        $code = 1
+        $result.Value = 1
     }
-    _acta_log_entry $s.id $s.title $code
+    _acta_log_entry $s.id $s.title $result.Value
+}
+
+# Runs the given IDs in order. Unless $continue is set, it stops at the first one that fails or is missing.
+function _acta_run_ids($ids, $data, $continue) {
+    $step = 0
+    foreach ($id in $ids) {
+        $step++
+        $code = 1
+        $s = $data | Where-Object { $_.id -eq $id } | Select-Object -First 1
+        if ($s) { _acta_run_one $s ([ref]$code) }
+        else { Write-Host "ID $id not found." -ForegroundColor Red }
+        if ($code -ne 0 -and -not $continue -and $step -lt @($ids).Count) {
+            Write-Host "Stopped at step $step of $(@($ids).Count). Use --continue to run the rest anyway." -ForegroundColor Yellow
+            return
+        }
+    }
+}
+
+# Takes --continue out of the arguments, wherever it is
+function _acta_split_continue($tokens) {
+    $rest = @($tokens | Where-Object { "$_" -ne '--continue' })
+    return @{ rest = $rest; continue = ($rest.Count -lt @($tokens).Count) }
+}
+
+function _acta_contains($text, $needle) {
+    return ("$text").IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
+# Why a list of snippets is not valid, or $null if it is
+function _acta_invalid($items) {
+    $seen = @{}
+    foreach ($s in $items) {
+        $n = 0
+        if ($null -eq $s -or -not [int]::TryParse("$($s.id)", [ref]$n) -or $n -lt 1) { return 'an entry has no valid id' }
+        if ($seen.ContainsKey($n)) { return "ID $n is repeated" }
+        $seen[$n] = $true
+        if (-not $s.title -or -not $s.command) { return "ID $n has no title or no command" }
+    }
+    return $null
+}
+
+# git reports failures through its exit code; it never throws
+function _acta_git {
+    & git -C $actaDir @args | Out-Host
+    return ($LASTEXITCODE -eq 0)
+}
+
+function _acta_git_ready {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Write-Host "git is not installed." -ForegroundColor Red; return $false }
+    if (-not (Test-Path -LiteralPath "$actaDir\.git")) { Write-Host "$actaDir is not a git repository. See Sync in the README." -ForegroundColor Red; return $false }
+    return $true
 }
 
 function _acta_fzf_select($data) {
+    if (-not (Get-Command fzf -ErrorAction SilentlyContinue)) {
+        Write-Host "The picker needs fzf. Without it: acta run <id>" -ForegroundColor Yellow
+        return $null
+    }
     $lines = $data | ForEach-Object {
         $tags = if ($_.tags -and $_.tags.Count -gt 0) { " [" + ($_.tags -join ",") + "]" } else { "" }
         "[$($_.id)] $($_.title)$tags — $($_.description)"
@@ -156,11 +247,14 @@ function acta {
                 Write-Host 'Usage: acta add "title" "description" "command" [tag1 tag2 ...]' -ForegroundColor Yellow
                 return
             }
-            $tags = if ($args2.Count -gt 3) { @($args2[3..($args2.Count-1)]) } else { @() }
+            $tags = @()
+            if ($args2.Count -gt 3) { $tags = @($args2[3..($args2.Count-1)] | ForEach-Object { $_ } | ForEach-Object { "$_" }) }
             $data = _acta_load
+            $chains = _acta_load_file $actaChains
+            if ($null -eq $data -or $null -eq $chains) { return }
             $now  = Get-Date -Format "yyyy-MM-dd HH:mm"
             $data.Add([PSCustomObject]@{
-                id          = (_acta_next_id $data)
+                id          = (_acta_next_snippet_id $data $chains)
                 title       = $p1
                 description = $p2
                 command     = $p3
@@ -168,7 +262,7 @@ function acta {
                 created     = $now
                 updated     = $now
             }) | Out-Null
-            _acta_save $data
+            if (-not (_acta_save $data)) { return }
             Write-Host "Added [$($data[-1].id)] $p1" -ForegroundColor Green
         }
 
@@ -178,6 +272,7 @@ function acta {
             $n = 0
             if (-not [int]::TryParse($p1, [ref]$n)) { Write-Host "Invalid ID." -ForegroundColor Red; return }
             $data = _acta_load
+            if ($null -eq $data) { return }
             $s = $data | Where-Object { $_.id -eq $n }
             if (-not $s) { Write-Host "ID $n not found." -ForegroundColor Red; return }
             if ($args2.Count -gt 1) {
@@ -202,13 +297,14 @@ function acta {
                 if ($tg) { $s.tags        = @($tg -split '\s+' | Where-Object { $_ }) }
             }
             $s.updated = Get-Date -Format "yyyy-MM-dd HH:mm"
-            _acta_save $data
+            if (-not (_acta_save $data)) { return }
             Write-Host "Updated." -ForegroundColor Green
         }
 
         # ── list ─────────────────────────────────────────────────────────
         "list" {
             $data = _acta_load
+            if ($null -eq $data) { return }
             if ($data.Count -eq 0) { Write-Host "No acta yet."; return }
             if ($p1 -eq "--tag" -and $p2) {
                 $data = $data | Where-Object { $_.tags -contains $p2 }
@@ -221,9 +317,10 @@ function acta {
         "search" {
             if (-not $p1) { Write-Host "Usage: acta search <text>" -ForegroundColor Yellow; return }
             $data = _acta_load
+            if ($null -eq $data) { return }
             $results = $data | Where-Object {
-                $_.title -match $p1 -or $_.description -match $p1 -or
-                $_.command -match $p1 -or ($_.tags -and $_.tags -contains $p1)
+                $s = $_
+                @($s.title, $s.description, $s.command) + @($s.tags) | Where-Object { _acta_contains $_ $p1 }
             }
             if (-not $results) { Write-Host "No results for '$p1'."; return }
             @($results) | ForEach-Object { _acta_print $_ }
@@ -232,71 +329,64 @@ function acta {
         # ── run ──────────────────────────────────────────────────────────
         "run" {
             $data = _acta_load
+            if ($null -eq $data) { return }
             if ($data.Count -eq 0) { Write-Host "No acta yet."; return }
-            if ($args2.Count -eq 0) {
+            $split = _acta_split_continue $args2
+            if ($split.rest.Count -eq 0) {
                 $id = _acta_fzf_select $data
-                if ($null -eq $id) { return }
-                $s = $data | Where-Object { $_.id -eq $id }
-                if ($s) { _acta_run_one $s }
+                if ($null -ne $id) { _acta_run_ids @($id) $data $false }
                 return
             }
-            $ids = _acta_parse_ids $args2
+            $ids = _acta_parse_ids $split.rest
             if ($null -eq $ids) { return }
             if ($ids.Count -eq 0) { Write-Host "No valid IDs provided." -ForegroundColor Yellow; return }
-            foreach ($id in $ids) {
-                $s = $data | Where-Object { $_.id -eq $id }
-                if (-not $s) { Write-Host "ID $id not found." -ForegroundColor Red; continue }
-                _acta_run_one $s
-            }
+            _acta_run_ids $ids $data $split.continue
         }
 
         # ── delete ───────────────────────────────────────────────────────
         "delete" {
             $data = _acta_load
+            $chains = _acta_load_file $actaChains
+            if ($null -eq $data -or $null -eq $chains) { return }
             if ($data.Count -eq 0) { Write-Host "No acta."; return }
-            if ($args2.Count -gt 0) {
-                $ids = _acta_parse_ids $args2
-                if ($null -eq $ids) { return }
-                if ($ids.Count -eq 0) { Write-Host "No valid IDs provided." -ForegroundColor Yellow; return }
-                $deleted = [System.Collections.ArrayList]@()
-                foreach ($id in $ids) {
-                    $s = $data | Where-Object { $_.id -eq $id }
-                    if (-not $s) { Write-Host "ID $id not found." -ForegroundColor Red; continue }
-                    Write-Host "Deleted:" -ForegroundColor Green
-                    _acta_print $s
-                    $deleted.Add($id) | Out-Null
+            $wanted = $args2
+            if ($args2.Count -eq 0) {
+                $data | ForEach-Object {
+                    Write-Host "[$($_.id)] $($_.title)" -ForegroundColor Cyan
+                    Write-Host "    $($_.description)" -ForegroundColor Gray
                 }
-                if ($deleted.Count -eq 0) { return }
-                $new = [System.Collections.ArrayList]@()
-                $data | Where-Object { $deleted -notcontains $_.id } | ForEach-Object { $new.Add($_) | Out-Null }
-                _acta_save $new
-                return
+                Write-Host ""
+                $wanted = @(Read-Host "ID to delete")
             }
-            $data | ForEach-Object {
-                Write-Host "[$($_.id)] $($_.title)" -ForegroundColor Cyan
-                Write-Host "    $($_.description)" -ForegroundColor Gray
+            $ids = _acta_parse_ids $wanted
+            if ($null -eq $ids) { return }
+            if ($ids.Count -eq 0) { Write-Host "No valid IDs provided." -ForegroundColor Yellow; return }
+            $deleted = [System.Collections.ArrayList]@()
+            foreach ($id in ($ids | Select-Object -Unique)) {
+                $s = $data | Where-Object { $_.id -eq $id }
+                if (-not $s) { Write-Host "ID $id not found." -ForegroundColor Red; continue }
+                $deleted.Add($s) | Out-Null
             }
-            Write-Host ""
-            $input_id = Read-Host "ID to delete"
-            $n = 0
-            if (-not [int]::TryParse($input_id.Trim(), [ref]$n)) {
-                Write-Host "Invalid ID." -ForegroundColor Red; return
+            if ($deleted.Count -eq 0) { return }
+            $gone = @($deleted | ForEach-Object { $_.id })
+            if (-not (_acta_save @($data | Where-Object { $gone -notcontains $_.id }))) { return }
+            foreach ($s in $deleted) {
+                Write-Host "Deleted:" -ForegroundColor Green
+                _acta_print $s
+                $using = @($chains | Where-Object { $_.ids -contains $s.id } | ForEach-Object { "'$($_.name)'" })
+                if ($using.Count) { Write-Host "Still a step of $($using -join ', '): that chain will stop there until you edit it." -ForegroundColor Yellow }
             }
-            $new = [System.Collections.ArrayList]@()
-            $data | Where-Object { $_.id -ne $n } | ForEach-Object { $new.Add($_) | Out-Null }
-            if ($new.Count -eq $data.Count) { Write-Host "ID $n not found." -ForegroundColor Red; return }
-            _acta_save $new
-            Write-Host "Deleted." -ForegroundColor Green
         }
 
         # ── log ──────────────────────────────────────────────────────────
         "log" {
             if ($p1 -eq "clear") {
-                _acta_save_file $actaLogFile ([System.Collections.ArrayList]@())
+                if (-not (_acta_save_file $actaLogFile @())) { return }
                 Write-Host "Log cleared." -ForegroundColor Green
                 return
             }
             $log = _acta_load_file $actaLogFile
+            if ($null -eq $log) { return }
             if ($log.Count -eq 0) { Write-Host "No log entries yet."; return }
             $log | ForEach-Object {
                 $ok = if ($_.exit_code -eq 0) { "OK" } else { "FAIL($($_.exit_code))" }
@@ -310,6 +400,7 @@ function acta {
         # ── chain ─────────────────────────────────────────────────────────
         "chain" {
             $chains = _acta_load_file $actaChains
+            if ($null -eq $chains) { return }
             switch ($p1) {
                 "add" {
                     $name = $p2; $desc = $p3
@@ -328,7 +419,7 @@ function acta {
                         ids         = @($ids)
                         created     = (Get-Date -Format "yyyy-MM-dd HH:mm")
                     }) | Out-Null
-                    _acta_save_file $actaChains $chains
+                    if (-not (_acta_save_file $actaChains $chains)) { return }
                     Write-Host "Chain '$name' created ($($ids.Count) steps)." -ForegroundColor Green
                 }
                 "edit" {
@@ -354,7 +445,7 @@ function acta {
                         if ($null -eq $ids -or $ids.Count -eq 0) { return }
                         $chain.ids = @($ids)
                     }
-                    _acta_save_file $actaChains $chains
+                    if (-not (_acta_save_file $actaChains $chains)) { return }
                     Write-Host "Chain '$($chain.name)' updated." -ForegroundColor Green
                 }
                 "list" {
@@ -367,23 +458,20 @@ function acta {
                     }
                 }
                 "run" {
-                    if (-not $p2) { Write-Host "Usage: acta chain run <name>" -ForegroundColor Yellow; return }
+                    if (-not $p2) { Write-Host "Usage: acta chain run <name> [--continue]" -ForegroundColor Yellow; return }
                     $chain = $chains | Where-Object { $_.name -eq $p2 }
                     if (-not $chain) { Write-Host "Chain '$p2' not found." -ForegroundColor Red; return }
                     $data = _acta_load
+                    if ($null -eq $data) { return }
                     Write-Host "Running chain: $($chain.name)" -ForegroundColor Cyan
-                    foreach ($id in $chain.ids) {
-                        $s = $data | Where-Object { $_.id -eq $id }
-                        if (-not $s) { Write-Host "ID $id not found — skipping." -ForegroundColor Yellow; continue }
-                        _acta_run_one $s
-                    }
+                    _acta_run_ids @($chain.ids) $data (_acta_split_continue $args2).continue
                 }
                 "delete" {
                     if (-not $p2) { Write-Host "Usage: acta chain delete <name>" -ForegroundColor Yellow; return }
                     $new = [System.Collections.ArrayList]@()
                     $chains | Where-Object { $_.name -ne $p2 } | ForEach-Object { $new.Add($_) | Out-Null }
                     if ($new.Count -eq $chains.Count) { Write-Host "Chain '$p2' not found." -ForegroundColor Red; return }
-                    _acta_save_file $actaChains $new
+                    if (-not (_acta_save_file $actaChains $new)) { return }
                     Write-Host "Chain '$p2' deleted." -ForegroundColor Green
                 }
                 default { Write-Host "Usage: acta chain <add|edit|list|run|delete>" -ForegroundColor Yellow }
@@ -392,6 +480,7 @@ function acta {
 
         # ── export / import ──────────────────────────────────────────────
         "export" {
+            if (-not (Test-Path -LiteralPath $actaFile)) { Write-Host "No acta yet."; return }
             $dest = if ($p1) { $p1 } else { ".\acta-export-$(Get-Date -Format 'yyyyMMdd-HHmm').json" }
             try {
                 Copy-Item $actaFile $dest -ErrorAction Stop
@@ -401,32 +490,43 @@ function acta {
 
         "import" {
             if (-not $p1) { Write-Host "Usage: acta import <file>" -ForegroundColor Yellow; return }
-            if (-not (Test-Path $p1)) { Write-Host "File not found: $p1" -ForegroundColor Red; return }
-            try {
-                Get-Content $p1 -Raw | ConvertFrom-Json | Out-Null
-            } catch { Write-Host "Invalid JSON file." -ForegroundColor Red; return }
-            $confirm = Read-Host "This will overwrite current acta. Continue? (y/n)"
+            if (-not (Test-Path -LiteralPath $p1)) { Write-Host "File not found: $p1" -ForegroundColor Red; return }
+            $items = _acta_load_file (Resolve-Path -LiteralPath $p1).ProviderPath
+            if ($null -eq $items) { return }
+            $why = if ($items.Count -eq 0) { 'it has no snippets' } else { _acta_invalid $items }
+            if ($why) { Write-Host "Not an acta export: $why. Nothing was changed." -ForegroundColor Red; return }
+            $confirm = Read-Host "This will replace your current acta with $($items.Count) snippets. Continue? (y/n)"
             if ($confirm -ne "y") { Write-Host "Cancelled."; return }
-            Copy-Item $p1 $actaFile -Force
-            Write-Host "Imported from $p1" -ForegroundColor Green
+            if (Test-Path -LiteralPath $actaFile) {
+                $copy = "$actaFile.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+                try { Copy-Item -LiteralPath $actaFile $copy -ErrorAction Stop }
+                catch { Write-Host "Could not back up the current acta, so nothing was imported — $_" -ForegroundColor Red; return }
+                Write-Host "Previous acta kept in $copy" -ForegroundColor DarkGray
+            }
+            if (-not (_acta_save $items)) { return }
+            Write-Host "Imported $($items.Count) snippets from $p1" -ForegroundColor Green
         }
 
         # ── push / pull (git remote) ─────────────────────────────────────
         "push" {
-            try {
-                git -C $actaDir add acta.json acta-log.json acta-chains.json 2>&1
-                $msg = "acta: sync $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
-                git -C $actaDir commit -m $msg 2>&1
-                git -C $actaDir push 2>&1
-                Write-Host "Pushed." -ForegroundColor Green
-            } catch { Write-Host "Push failed — $_" -ForegroundColor Red }
+            if (-not (_acta_git_ready)) { return }
+            $files = @('acta.json', 'acta-log.json', 'acta-chains.json' | Where-Object { Test-Path -LiteralPath "$actaDir\$_" })
+            if ($files.Count -eq 0) { Write-Host "Nothing to push yet."; return }
+            if (-not (_acta_git add -- @files)) { Write-Host "Push failed: git add did not work." -ForegroundColor Red; return }
+            & git -C $actaDir diff --cached --quiet -- @files
+            if ($LASTEXITCODE -ne 0) {
+                if (-not (_acta_git commit -m "acta: sync $(Get-Date -Format 'yyyy-MM-dd HH:mm')" -- @files)) {
+                    Write-Host "Push failed: git commit did not work." -ForegroundColor Red; return
+                }
+            }
+            if (_acta_git push) { Write-Host "Pushed." -ForegroundColor Green }
+            else { Write-Host "Push failed. The commit stays in $actaDir." -ForegroundColor Red }
         }
 
         "pull" {
-            try {
-                git -C $actaDir pull 2>&1
-                Write-Host "Pulled." -ForegroundColor Green
-            } catch { Write-Host "Pull failed — $_" -ForegroundColor Red }
+            if (-not (_acta_git_ready)) { return }
+            if (_acta_git pull) { Write-Host "Pulled." -ForegroundColor Green }
+            else { Write-Host "Pull failed." -ForegroundColor Red }
         }
 
         # ── help ─────────────────────────────────────────────────────────
@@ -437,10 +537,11 @@ function acta {
             Write-Host "  acta edit <id> [--title X] [--desc X] [--cmd X] [--tags a b c]   (no flags = interactive)"
             Write-Host "  acta list [--tag <tag>]"
             Write-Host "  acta search <text>"
-            Write-Host "  acta run [id[,id,...]]     (no id = fzf picker)"
+            Write-Host "  acta run [id[,id,...]] [--continue]     (no id = fzf picker)"
             Write-Host "  acta delete [id[,id,...]]  (no id = interactive)"
             Write-Host "  acta log [clear]"
             Write-Host "  acta chain add|edit|list|run|delete"
+            Write-Host "  acta chain run <name> [--continue]     (without it, stops at the first failure)"
             Write-Host "  acta chain edit <name> [--name X] [--desc X] [--ids 1,4,7]"
             Write-Host "  acta export [file]"
             Write-Host "  acta import <file>"
