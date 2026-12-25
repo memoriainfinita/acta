@@ -46,7 +46,7 @@ Sole remote since 2026-09-01; the Forgejo mirror was dropped.
 - Snippets run in a script block with its own scope instead of `Invoke-Expression`: one that used `$s` changed the log entry.
 - `import` checks that the file is a list of snippets and keeps a dated copy. `search` is plain text, tags included.
 - `tags` is always a list and `id` a whole number, as the README says.
-- Not deployed: `$HOME\scripts\acta.ps1` still has the previous version.
+- Deployed to `$HOME\scripts\acta.ps1`. Previous copy: `_BACKUPS/acta-2026-12-25-deployed.ps1`
 
 ### 2026-09-24 — `state.md` versioned again
 
